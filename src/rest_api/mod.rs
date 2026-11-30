@@ -50,10 +50,17 @@ const MAX_LOGGED_SCHEME_CHARS: usize = 16;
 /// Callbacks that customize an [`Authorizer`]. They run after the token has been verified and the
 /// configured required claims have been checked. Every method has a no-op default.
 ///
+/// [`build_context`](Self::build_context) can hand the hooks after it a [`State`](Self::State),
+/// such as a record it read, so they don't read it again. Unlike the context, the state isn't sent
+/// to the integration. Hooks that keep nothing declare `type State = ();`.
+///
 /// Returning an error from [`validate_claims`](Self::validate_claims) denies the request. Errors
 /// from the other hooks fail the request with a 500, except [`Error::Unauthorized`]
 /// (`Err(Error::Unauthorized.into())`), which denies it.
 pub trait AuthorizerHooks: Send + Sync {
+    /// What [`build_context`](Self::build_context) hands the hooks after it, for the same request.
+    type State: Default + Send + Sync;
+
     fn validate_claims(
         &self,
         claims: &Claims,
@@ -62,16 +69,16 @@ pub trait AuthorizerHooks: Send + Sync {
         async { Ok(()) }
     }
 
-    /// Returns the context to send to the integration. `context` holds the default `tenantId`,
-    /// `appId`, and `userId` values and the `MONDO_CONTEXT_CLAIMS` mappings; the hook can add,
-    /// replace, or remove entries.
+    /// Returns the context to send to the integration, and the [`State`](Self::State) for the
+    /// hooks after it. `context` holds the default `tenantId`, `appId`, and `userId` values and the
+    /// `MONDO_CONTEXT_CLAIMS` mappings; the hook can add, replace, or remove entries.
     fn build_context(
         &self,
         claims: &Claims,
         context: Context,
-    ) -> impl Future<Output = Result<Context, BoxError>> + Send {
+    ) -> impl Future<Output = Result<(Context, Self::State), BoxError>> + Send {
         let _ = claims;
-        async move { Ok(context) }
+        async move { Ok((context, Self::State::default())) }
     }
 
     /// Fields merged over the `MONDO_POLICY_STATEMENT` policy statement.
@@ -81,6 +88,20 @@ pub trait AuthorizerHooks: Send + Sync {
     ) -> impl Future<Output = Result<PolicyStatementOverride, BoxError>> + Send {
         let _ = input;
         async { Ok(PolicyStatementOverride::default()) }
+    }
+
+    /// The API key whose usage plan meters the request, for an API whose key source is
+    /// `AUTHORIZER`. `context` and `state` are the ones [`build_context`](Self::build_context)
+    /// returned. API Gateway caches it with the policy, per token. `None`, the default, names no
+    /// key, so a method that requires one refuses the request with a 403.
+    fn usage_identifier_key(
+        &self,
+        claims: &Claims,
+        context: &Context,
+        state: &Self::State,
+    ) -> impl Future<Output = Result<Option<String>, BoxError>> + Send {
+        let _ = (claims, context, state);
+        async { Ok(None) }
     }
 }
 
@@ -95,7 +116,9 @@ pub struct PolicyInput<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoHooks;
 
-impl AuthorizerHooks for NoHooks {}
+impl AuthorizerHooks for NoHooks {
+    type State = ();
+}
 
 /// A REST API token authorizer. Create one per Lambda execution environment so the OIDC discovery
 /// document and JWKS are cached across invocations.
@@ -189,7 +212,7 @@ impl<H: AuthorizerHooks> Authorizer<H> {
 
         let mut context = build_default_context(&claims);
         context.extend(build_mapped_context(&claims, &self.config.context_claims));
-        let context = self
+        let (context, state) = self
             .hooks
             .build_context(&claims, context)
             .await
@@ -204,9 +227,15 @@ impl<H: AuthorizerHooks> Authorizer<H> {
                 .await
                 .map_err(Error::from_hook)?,
         );
+        let usage_identifier_key = self
+            .hooks
+            .usage_identifier_key(&claims, &context, &state)
+            .await
+            .map_err(Error::from_hook)?;
         let principal_id =
             get_claim(&claims, "sub").unwrap_or_else(|| DEFAULT_PRINCIPAL_ID.to_owned());
-        let response = build_response(principal_id, method_arn, policy_statement, context);
+        let mut response = build_response(principal_id, method_arn, policy_statement, context);
+        response.usage_identifier_key = usage_identifier_key;
 
         tracing::debug!(method_arn, "Authorizer success");
 

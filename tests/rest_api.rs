@@ -206,6 +206,8 @@ struct CustomHooks {
 }
 
 impl AuthorizerHooks for CustomHooks {
+    type State = ();
+
     async fn validate_claims(&self, claims: &Claims) -> Result<(), BoxError> {
         if get_claim(claims, "azp").as_deref() != Some(self.expected_app_id) {
             return Err("unexpected app".into());
@@ -218,7 +220,7 @@ impl AuthorizerHooks for CustomHooks {
         &self,
         claims: &Claims,
         mut context: Context,
-    ) -> Result<Context, BoxError> {
+    ) -> Result<(Context, ()), BoxError> {
         if get_claim(claims, "email").as_deref() == Some("blocked@example.com") {
             return Err(Error::Unauthorized.into());
         }
@@ -234,7 +236,7 @@ impl AuthorizerHooks for CustomHooks {
         context.insert("isAdmin".to_owned(), true.into());
         context.remove("userId");
 
-        Ok(context)
+        Ok((context, ()))
     }
 
     async fn build_policy_statement(
@@ -253,6 +255,85 @@ impl AuthorizerHooks for CustomHooks {
             ..Default::default()
         })
     }
+}
+
+/// Names a key from the context and state `build_context` made, and the token's claims.
+struct UsageHooks;
+
+/// What `UsageHooks::build_context` read, which the integration mustn't see.
+#[derive(Default)]
+struct Plan {
+    key: String,
+}
+
+impl AuthorizerHooks for UsageHooks {
+    type State = Plan;
+
+    async fn build_context(
+        &self,
+        _claims: &Claims,
+        mut context: Context,
+    ) -> Result<(Context, Plan), BoxError> {
+        context.insert("plan".to_owned(), "high".into());
+        let key = format!("key-of-{}", context["tenantId"].to_js_string());
+        Ok((context, Plan { key }))
+    }
+
+    async fn usage_identifier_key(
+        &self,
+        claims: &Claims,
+        context: &Context,
+        state: &Plan,
+    ) -> Result<Option<String>, BoxError> {
+        match get_claim(claims, "email").as_deref() {
+            Some("broken@example.com") => Err("key store unavailable".into()),
+            Some("blocked@example.com") => Err(Error::Unauthorized.into()),
+            Some("unmetered@example.com") => Ok(None),
+            _ => Ok(Some(format!(
+                "{}-{}",
+                state.key,
+                context["plan"].to_js_string()
+            ))),
+        }
+    }
+}
+
+#[tokio::test]
+async fn returns_the_usage_identifier_key_a_hook_names() {
+    let idp = Idp::start().await;
+    let authorizer = Authorizer::new(idp.config()).with_hooks(UsageHooks);
+
+    let response = authorizer
+        .authorize(&event(&idp.token(json!({}))))
+        .await
+        .unwrap();
+    let response = serde_json::to_value(&response).unwrap();
+    assert_eq!(response["usageIdentifierKey"], "key-of-tnt_123-high");
+    // The state reaches the later hooks only, not the integration.
+    assert!(!response["context"].to_string().contains("key-of-"));
+
+    let unmetered = authorizer
+        .authorize(&event(
+            &idp.token(json!({ "email": "unmetered@example.com" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unmetered.usage_identifier_key, None);
+
+    let blocked = authorizer
+        .authorize(&event(
+            &idp.token(json!({ "email": "blocked@example.com" })),
+        ))
+        .await
+        .unwrap_err();
+    assert!(blocked.is_unauthorized());
+
+    let broken = authorizer
+        .authorize(&event(&idp.token(json!({ "email": "broken@example.com" }))))
+        .await
+        .unwrap_err();
+    assert!(matches!(broken, Error::Hook(_)));
+    assert_eq!(broken.to_string(), "key store unavailable");
 }
 
 #[tokio::test]

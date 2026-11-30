@@ -55,14 +55,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
 struct SecretContextHooks;
 
 impl AuthorizerHooks for SecretContextHooks {
+    type State = ();
+
     async fn build_context(
         &self,
         _claims: &Claims,
         mut context: Context,
-    ) -> Result<Context, BoxError> {
+    ) -> Result<(Context, ()), BoxError> {
         context.insert("sensitiveValue".to_owned(), "do-not-log".into());
 
-        Ok(context)
+        Ok((context, ()))
     }
 }
 

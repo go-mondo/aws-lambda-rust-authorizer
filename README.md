@@ -147,6 +147,8 @@ struct Hooks {
 }
 
 impl AuthorizerHooks for Hooks {
+    type State = ();
+
     async fn validate_claims(&self, claims: &Claims) -> Result<(), BoxError> {
         let tenant_id = get_claim(claims, "tnt").unwrap_or_default();
         let app_id = get_claim(claims, "azp");
@@ -163,7 +165,7 @@ impl AuthorizerHooks for Hooks {
         &self,
         claims: &Claims,
         mut context: Context,
-    ) -> Result<Context, BoxError> {
+    ) -> Result<(Context, ()), BoxError> {
         for (key, claim_name) in [
             ("email", "email"),
             ("scopes", "scope"),
@@ -174,7 +176,7 @@ impl AuthorizerHooks for Hooks {
             }
         }
 
-        Ok(context)
+        Ok((context, ()))
     }
 
     // This decides per method, so the authorizer must not cache results: API Gateway caches them
@@ -227,9 +229,44 @@ async fn main() -> Result<(), lambda_runtime::Error> {
 ```
 
 `build_context` receives the default and `MONDO_CONTEXT_CLAIMS` context and returns the context to
-send, so it can also replace or remove entries, such as dropping `appId`. Errors from
+send, so it can also replace or remove entries, such as dropping `appId`. It also returns the hooks'
+`State`, which `usage_identifier_key` receives: something it read, such as a record, that the later
+hooks need but the integration shouldn't see. Hooks that keep nothing declare `type State = ();`.
+Errors from
 `build_context` and `build_policy_statement` fail the request with a 500,
 unless the error is `Error::Unauthorized`, which denies it.
+
+For an API whose `apiKeySourceType` is `AUTHORIZER`, `usage_identifier_key` names the API key whose
+usage plan meters the request. It receives the context and state `build_context` returned, so a key
+read there needn't be read again, and its default, `None`, leaves `usageIdentifierKey` null. API Gateway
+caches the key with the policy, per token, and a method with `apiKeyRequired` refuses a request
+without one with a 403. Its errors are treated like `build_context`'s.
+
+```rust
+impl AuthorizerHooks for Hooks {
+    /// The usage key of the tenant the request acts on, read with the tenant.
+    type State = Option<String>;
+
+    async fn build_context(
+        &self,
+        claims: &Claims,
+        context: Context,
+    ) -> Result<(Context, Option<String>), BoxError> {
+        let tenant_id = get_claim(claims, "tnt").ok_or(Error::Unauthorized)?;
+        let tenant = self.tenants.find(&tenant_id).await?.ok_or(Error::Unauthorized)?;
+        Ok((context, tenant.usage_key))
+    }
+
+    async fn usage_identifier_key(
+        &self,
+        _claims: &Claims,
+        _context: &Context,
+        usage_key: &Option<String>,
+    ) -> Result<Option<String>, BoxError> {
+        Ok(usage_key.clone())
+    }
+}
+```
 
 This example decides per method and returns a policy for the requested `methodArn` only. Because
 API Gateway caches results per token, turn result caching off for an authorizer like this, as
