@@ -10,6 +10,8 @@ struct Hooks {
 }
 
 impl AuthorizerHooks for Hooks {
+    type State = ();
+
     async fn validate_claims(&self, claims: &Claims) -> Result<(), BoxError> {
         let tenant_id = get_claim(claims, "tnt").unwrap_or_default();
         let app_id = get_claim(claims, "azp");
@@ -26,7 +28,7 @@ impl AuthorizerHooks for Hooks {
         &self,
         claims: &Claims,
         mut context: Context,
-    ) -> Result<Context, BoxError> {
+    ) -> Result<(Context, ()), BoxError> {
         for (key, claim_name) in [
             ("email", "email"),
             ("scopes", "scope"),
@@ -37,7 +39,7 @@ impl AuthorizerHooks for Hooks {
             }
         }
 
-        Ok(context)
+        Ok((context, ()))
     }
 
     // This decides per method, so the authorizer must not cache results: API Gateway caches them
