@@ -255,6 +255,75 @@ impl AuthorizerHooks for CustomHooks {
     }
 }
 
+/// Names a key from the context `build_context` made and the token's claims.
+struct UsageHooks;
+
+impl AuthorizerHooks for UsageHooks {
+    async fn build_context(
+        &self,
+        _claims: &Claims,
+        mut context: Context,
+    ) -> Result<Context, BoxError> {
+        context.insert("plan".to_owned(), "high".into());
+        Ok(context)
+    }
+
+    async fn usage_identifier_key(
+        &self,
+        claims: &Claims,
+        context: &Context,
+    ) -> Result<Option<String>, BoxError> {
+        match get_claim(claims, "email").as_deref() {
+            Some("broken@example.com") => Err("key store unavailable".into()),
+            Some("blocked@example.com") => Err(Error::Unauthorized.into()),
+            Some("unmetered@example.com") => Ok(None),
+            _ => Ok(Some(format!(
+                "{}-{}",
+                context["tenantId"].to_js_string(),
+                context["plan"].to_js_string()
+            ))),
+        }
+    }
+}
+
+#[tokio::test]
+async fn returns_the_usage_identifier_key_a_hook_names() {
+    let idp = Idp::start().await;
+    let authorizer = Authorizer::new(idp.config()).with_hooks(UsageHooks);
+
+    let response = authorizer
+        .authorize(&event(&idp.token(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&response).unwrap()["usageIdentifierKey"],
+        "tnt_123-high"
+    );
+
+    let unmetered = authorizer
+        .authorize(&event(
+            &idp.token(json!({ "email": "unmetered@example.com" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unmetered.usage_identifier_key, None);
+
+    let blocked = authorizer
+        .authorize(&event(
+            &idp.token(json!({ "email": "blocked@example.com" })),
+        ))
+        .await
+        .unwrap_err();
+    assert!(blocked.is_unauthorized());
+
+    let broken = authorizer
+        .authorize(&event(&idp.token(json!({ "email": "broken@example.com" }))))
+        .await
+        .unwrap_err();
+    assert!(matches!(broken, Error::Hook(_)));
+    assert_eq!(broken.to_string(), "key store unavailable");
+}
+
 #[tokio::test]
 async fn runs_custom_hooks() {
     let idp = Idp::start().await;

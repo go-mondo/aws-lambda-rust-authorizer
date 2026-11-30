@@ -1,6 +1,6 @@
 [package]
 name = "mondo-lambda-authorizer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "AWS Lambda Rust authorizers for Mondo Identity."
 repository = "https://github.com/go-mondo/aws-lambda-rust-authorizer"

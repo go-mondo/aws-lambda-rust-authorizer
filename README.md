@@ -231,6 +231,27 @@ send, so it can also replace or remove entries, such as dropping `appId`. Errors
 `build_context` and `build_policy_statement` fail the request with a 500,
 unless the error is `Error::Unauthorized`, which denies it.
 
+For an API whose `apiKeySourceType` is `AUTHORIZER`, `usage_identifier_key` names the API key whose
+usage plan meters the request. It receives the context `build_context` returned, so a key looked up
+there can be read back, and its default, `None`, leaves `usageIdentifierKey` null. API Gateway
+caches the key with the policy, per token, and a method with `apiKeyRequired` refuses a request
+without one with a 403. Its errors are treated like `build_context`'s.
+
+```rust
+impl AuthorizerHooks for Hooks {
+    async fn usage_identifier_key(
+        &self,
+        _claims: &Claims,
+        context: &Context,
+    ) -> Result<Option<String>, BoxError> {
+        let Some(tenant_id) = context.get("tenantId") else {
+            return Ok(None);
+        };
+        self.usage_keys.find(&tenant_id.to_js_string()).await
+    }
+}
+```
+
 This example decides per method and returns a policy for the requested `methodArn` only. Because
 API Gateway caches results per token, turn result caching off for an authorizer like this, as
 below. Otherwise a cached decision for one method is reused for the token's other requests.

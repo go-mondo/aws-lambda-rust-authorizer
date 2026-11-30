@@ -82,6 +82,19 @@ pub trait AuthorizerHooks: Send + Sync {
         let _ = input;
         async { Ok(PolicyStatementOverride::default()) }
     }
+
+    /// The API key whose usage plan meters the request, for an API whose key source is
+    /// `AUTHORIZER`. `context` is the one [`build_context`](Self::build_context) returned. API
+    /// Gateway caches it with the policy, per token. `None`, the default, names no key, so a method
+    /// that requires one refuses the request with a 403.
+    fn usage_identifier_key(
+        &self,
+        claims: &Claims,
+        context: &Context,
+    ) -> impl Future<Output = Result<Option<String>, BoxError>> + Send {
+        let _ = (claims, context);
+        async { Ok(None) }
+    }
 }
 
 /// Input to [`AuthorizerHooks::build_policy_statement`].
@@ -204,9 +217,15 @@ impl<H: AuthorizerHooks> Authorizer<H> {
                 .await
                 .map_err(Error::from_hook)?,
         );
+        let usage_identifier_key = self
+            .hooks
+            .usage_identifier_key(&claims, &context)
+            .await
+            .map_err(Error::from_hook)?;
         let principal_id =
             get_claim(&claims, "sub").unwrap_or_else(|| DEFAULT_PRINCIPAL_ID.to_owned());
-        let response = build_response(principal_id, method_arn, policy_statement, context);
+        let mut response = build_response(principal_id, method_arn, policy_statement, context);
+        response.usage_identifier_key = usage_identifier_key;
 
         tracing::debug!(method_arn, "Authorizer success");
 
