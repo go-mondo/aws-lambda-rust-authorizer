@@ -549,5 +549,6 @@ pnpm install && pnpm check && pnpm build
 cargo lambda build --release --arm64   # optional: build the Lambda binary locally
 ```
 
-The npm package publishes `Cargo.toml`, `Cargo.lock`, and `src/**/*.rs` so the construct can build
-the handler from `node_modules`. Keep the versions in `Cargo.toml` and `package.json` in sync.
+The npm package publishes `Cargo.toml`, `Cargo.lock`, `src/**/*.rs`, and `examples/**/*.rs` so the
+construct can build the handler from `node_modules`; Cargo refuses a manifest whose declared
+`[[example]]` is missing. Keep the versions in `Cargo.toml` and `package.json` in sync.
