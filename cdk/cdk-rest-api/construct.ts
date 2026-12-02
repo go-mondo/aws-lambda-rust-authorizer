@@ -6,6 +6,8 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import { RustFunction, type RustFunctionProps } from "cargo-lambda-cdk";
 import type { Construct } from "constructs";
 
+export * from "./scope-role.js";
+
 export type ClaimExpectation = string | number | boolean | string[] | number[] | boolean[];
 
 export interface PolicyStatementOverride {
