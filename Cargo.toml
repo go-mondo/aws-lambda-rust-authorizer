@@ -1,13 +1,20 @@
 [package]
 name = "mondo-lambda-authorizer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "AWS Lambda Rust authorizers for Mondo Identity."
 repository = "https://github.com/go-mondo/aws-lambda-rust-authorizer"
 readme = "README.md"
 
+[features]
+# Tenant-scoped STS credentials for the integrations: `credentials`.
+sts = ["dep:aws-config", "dep:aws-sdk-sts", "dep:indexmap"]
+
 [dependencies]
+aws-config = { version = "1.13.4", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"], optional = true }
+aws-sdk-sts = { version = "1.130.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"], optional = true }
 aws_lambda_events = { version = "1.2.1", default-features = false, features = ["apigw"] }
+indexmap = { version = "2.14.2", optional = true }
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"], default-features = false }
 lambda_runtime = { version = "1.5.0", default-features = false, features = ["tracing"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
@@ -20,11 +27,16 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [dev-dependencies]
 jsonwebtoken = { version = "12.0.0", features = ["use_pem", "rust_crypto"] }
+url = "2.5.8"
 wiremock = "0.6.5"
 
 [[bin]]
 name = "mondo-rest-api-authorizer"
 path = "src/bin/mondo-rest-api-authorizer.rs"
+
+[[example]]
+name = "tenant_scoped_credentials"
+required-features = ["sts"]
 
 [profile.release]
 codegen-units = 1

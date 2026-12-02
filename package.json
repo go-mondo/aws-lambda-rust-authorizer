@@ -1,6 +1,6 @@
 {
   "name": "@go-mondo/aws-lambda-rust-authorizer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "AWS Lambda Rust authorizers for Mondo Identity, with AWS CDK constructs.",
   "type": "module",
   "sideEffects": false,
@@ -28,6 +28,7 @@
     "dist",
     "Cargo.toml",
     "Cargo.lock",
+    "examples/**/*.rs",
     "src/**/*.rs"
   ],
   "publishConfig": {
