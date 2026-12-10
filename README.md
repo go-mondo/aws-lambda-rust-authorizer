@@ -234,7 +234,13 @@ send, so it can also replace or remove entries, such as dropping `appId`. It als
 hooks need but the integration shouldn't see. Hooks that keep nothing declare `type State = ();`.
 Errors from
 `build_context` and `build_policy_statement` fail the request with a 500,
-unless the error is `Error::Unauthorized`, which denies it.
+unless the error is `Error::Unauthorized`, which denies it (401).
+
+Any hook may return `Error::Forbidden` instead, when the token is valid but its bearer may not act,
+such as a suspended user or tenant. The authorizer then answers an explicit Deny of every method in the
+stage, with no context and no usage key, which API Gateway answers with a 403 rather than a 401. A
+client can tell the two apart: a 401 means its token is bad and it should sign in again, and a 403
+means it shouldn't. API Gateway caches the Deny per token, as it would an Allow.
 
 For an API whose `apiKeySourceType` is `AUTHORIZER`, `usage_identifier_key` names the API key whose
 usage plan meters the request. It receives the context and state `build_context` returned, so a key

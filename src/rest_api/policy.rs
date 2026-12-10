@@ -97,6 +97,17 @@ pub(crate) fn build_response(
     response
 }
 
+/// The answer to a request a hook refuses with [`Error::Forbidden`](super::Error::Forbidden): an
+/// explicit Deny of every method in `method_arn`'s stage, as an Allow would cover, so the cached
+/// answer refuses the token everywhere. It has no context, so the integration is handed nothing.
+pub(crate) fn forbidden_response(principal_id: String, method_arn: &str) -> AuthorizerResponse {
+    let statement = PolicyStatementOverride {
+        effect: Some(IamPolicyEffect::Deny),
+        ..PolicyStatementOverride::default()
+    };
+    build_response(principal_id, method_arn, statement, Context::new())
+}
+
 /// Converts a method ARN into an execute-api resource covering every method and path in the
 /// same API stage, e.g. `.../a1b2c3d4e5/prod/GET/customers/123` becomes
 /// `.../a1b2c3d4e5/prod/*/*`. API Gateway caches authorizer results per token, not per method,

@@ -6,7 +6,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Errors returned by the authorizer.
 ///
 /// [`Error::Unauthorized`] displays as `Unauthorized`, which API Gateway maps to a 401 response.
-/// Every other variant surfaces as a 500.
+/// [`Error::Forbidden`], from a hook, is answered with a Deny policy, which API Gateway maps to a
+/// 403. Every other variant surfaces as a 500.
 ///
 /// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[derive(Debug, thiserror::Error)]
@@ -14,6 +15,11 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub enum Error {
     #[error("Unauthorized")]
     Unauthorized,
+    /// A hook refuses a valid token: the authorizer answers a Deny policy rather than failing, so
+    /// the caller is told it may not (403), not that its token is bad (401). Only a hook returns it,
+    /// and [`Authorizer::authorize`](super::Authorizer::authorize) never does.
+    #[error("Forbidden")]
+    Forbidden,
     #[error("{0} is required")]
     MissingEnv(&'static str),
     #[error("the authorizer event has no methodArn")]
@@ -50,15 +56,17 @@ impl Error {
         matches!(self, Self::Unauthorized)
     }
 
-    /// Hooks deny a request by returning [`Error::Unauthorized`]; any other error is a failure.
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Forbidden)
+    }
+
+    /// Hooks refuse a request by returning [`Error::Unauthorized`] or [`Error::Forbidden`]; any
+    /// other error is a failure.
     pub(crate) fn from_hook(error: BoxError) -> Self {
-        if error
-            .downcast_ref::<Self>()
-            .is_some_and(Self::is_unauthorized)
-        {
-            Self::Unauthorized
-        } else {
-            Self::Hook(error)
+        match error.downcast_ref::<Self>() {
+            Some(Self::Unauthorized) => Self::Unauthorized,
+            Some(Self::Forbidden) => Self::Forbidden,
+            _ => Self::Hook(error),
         }
     }
 }
