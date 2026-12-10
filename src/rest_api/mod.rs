@@ -39,7 +39,7 @@ pub use aws_lambda_events::iam::{IamPolicyEffect, IamPolicyStatement};
 use claims::safe_claim_log_context;
 use discovery::{DISCOVERY_COOLDOWN, Discovery};
 use error::{error_log_context, unauthorized};
-use policy::build_response;
+use policy::{build_response, forbidden_response};
 
 /// Principal used when a verified token has no `sub` claim.
 const DEFAULT_PRINCIPAL_ID: &str = "mondo-user";
@@ -54,9 +54,12 @@ const MAX_LOGGED_SCHEME_CHARS: usize = 16;
 /// such as a record it read, so they don't read it again. Unlike the context, the state isn't sent
 /// to the integration. Hooks that keep nothing declare `type State = ();`.
 ///
-/// Returning an error from [`validate_claims`](Self::validate_claims) denies the request. Errors
-/// from the other hooks fail the request with a 500, except [`Error::Unauthorized`]
-/// (`Err(Error::Unauthorized.into())`), which denies it.
+/// Any hook may refuse the request with [`Error::Forbidden`] (`Err(Error::Forbidden.into())`): the
+/// token is valid, but its bearer may not act, and the answer is an explicit Deny of every method in
+/// the stage, without context or usage key, which API Gateway answers with a 403 and caches per token
+/// as it would an Allow. Any other error from [`validate_claims`](Self::validate_claims) denies the
+/// request as unauthorized (401). Errors from the other hooks fail the request with a 500, except
+/// [`Error::Unauthorized`] (`Err(Error::Unauthorized.into())`), which denies it (401).
 pub trait AuthorizerHooks: Send + Sync {
     /// What [`build_context`](Self::build_context) hands the hooks after it, for the same request.
     type State: Default + Send + Sync;
@@ -171,7 +174,8 @@ impl<H: AuthorizerHooks> Authorizer<H> {
         &self.config
     }
 
-    /// Authorizes a request. Denied requests return [`Error::Unauthorized`].
+    /// Authorizes a request. Denied requests return [`Error::Unauthorized`]; a request a hook
+    /// refuses with [`Error::Forbidden`] is answered with a Deny policy.
     pub async fn authorize(
         &self,
         event: &ApiGatewayCustomAuthorizerRequest,
@@ -199,8 +203,39 @@ impl<H: AuthorizerHooks> Authorizer<H> {
         tracing::info!(details = %safe_claim_log_context(&claims), "Token verified");
 
         assert_required_claims(&claims, &self.config.required_claims)?;
-        self.hooks.validate_claims(&claims).await.map_err(|error| {
-            let mut details = safe_claim_log_context(&claims);
+        let principal_id =
+            get_claim(&claims, "sub").unwrap_or_else(|| DEFAULT_PRINCIPAL_ID.to_owned());
+        let (policy_statement, context, usage_identifier_key) =
+            match self.run_hooks(&claims, method_arn).await {
+                Ok(answer) => answer,
+                Err(Error::Forbidden) => {
+                    tracing::debug!(method_arn, "Authorizer forbade the request");
+                    return Ok(forbidden_response(principal_id, method_arn));
+                }
+                Err(error) => return Err(error),
+            };
+        let mut response = build_response(principal_id, method_arn, policy_statement, context);
+        response.usage_identifier_key = usage_identifier_key;
+
+        tracing::debug!(method_arn, "Authorizer success");
+
+        Ok(response)
+    }
+
+    /// The hooks' policy statement, context and usage identifier key for the verified `claims`.
+    async fn run_hooks(
+        &self,
+        claims: &Claims,
+        method_arn: &str,
+    ) -> Result<(PolicyStatementOverride, Context, Option<String>), Error> {
+        self.hooks.validate_claims(claims).await.map_err(|error| {
+            if error
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_forbidden)
+            {
+                return Error::Forbidden;
+            }
+            let mut details = safe_claim_log_context(claims);
             if let (Value::Object(details), Value::Object(error_context)) =
                 (&mut details, error_log_context(error.as_ref()))
             {
@@ -210,36 +245,26 @@ impl<H: AuthorizerHooks> Authorizer<H> {
             unauthorized("custom_claim_validation_failed", details)
         })?;
 
-        let mut context = build_default_context(&claims);
-        context.extend(build_mapped_context(&claims, &self.config.context_claims));
+        let mut context = build_default_context(claims);
+        context.extend(build_mapped_context(claims, &self.config.context_claims));
         let (context, state) = self
             .hooks
-            .build_context(&claims, context)
+            .build_context(claims, context)
             .await
             .map_err(Error::from_hook)?;
 
         let policy_statement = self.config.policy_statement.clone().merge(
             self.hooks
-                .build_policy_statement(PolicyInput {
-                    claims: &claims,
-                    method_arn,
-                })
+                .build_policy_statement(PolicyInput { claims, method_arn })
                 .await
                 .map_err(Error::from_hook)?,
         );
         let usage_identifier_key = self
             .hooks
-            .usage_identifier_key(&claims, &context, &state)
+            .usage_identifier_key(claims, &context, &state)
             .await
             .map_err(Error::from_hook)?;
-        let principal_id =
-            get_claim(&claims, "sub").unwrap_or_else(|| DEFAULT_PRINCIPAL_ID.to_owned());
-        let mut response = build_response(principal_id, method_arn, policy_statement, context);
-        response.usage_identifier_key = usage_identifier_key;
-
-        tracing::debug!(method_arn, "Authorizer success");
-
-        Ok(response)
+        Ok((policy_statement, context, usage_identifier_key))
     }
 
     /// Verifies a JWT's signature against the IdP's JWKS and validates its issuer, audience, and

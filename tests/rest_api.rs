@@ -405,3 +405,133 @@ async fn fails_without_unauthorized_when_discovery_fails() {
     assert!(matches!(error, Error::DiscoveryCooldown));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+/// Forbids the token whose `email` names the hook to forbid it in, and lets any other through with
+/// extra context and a usage key, so a forbidden answer is seen to drop them.
+struct ForbiddingHooks;
+
+fn forbids(claims: &Claims, hook: &str) -> Result<(), BoxError> {
+    if get_claim(claims, "email").as_deref() == Some(hook) {
+        return Err(Error::Forbidden.into());
+    }
+    Ok(())
+}
+
+impl AuthorizerHooks for ForbiddingHooks {
+    type State = ();
+
+    async fn validate_claims(&self, claims: &Claims) -> Result<(), BoxError> {
+        forbids(claims, "validate_claims")
+    }
+
+    async fn build_context(
+        &self,
+        claims: &Claims,
+        mut context: Context,
+    ) -> Result<(Context, ()), BoxError> {
+        forbids(claims, "build_context")?;
+        context.insert("credentials".to_owned(), "secret".into());
+        Ok((context, ()))
+    }
+
+    async fn build_policy_statement(
+        &self,
+        input: PolicyInput<'_>,
+    ) -> Result<PolicyStatementOverride, BoxError> {
+        forbids(input.claims, "build_policy_statement")?;
+        Ok(PolicyStatementOverride {
+            resource: Some(vec![input.method_arn.to_owned()]),
+            ..Default::default()
+        })
+    }
+
+    async fn usage_identifier_key(
+        &self,
+        claims: &Claims,
+        _context: &Context,
+        _state: &(),
+    ) -> Result<Option<String>, BoxError> {
+        forbids(claims, "usage_identifier_key")?;
+        Ok(Some("key".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn answers_a_deny_of_the_whole_stage_when_a_hook_forbids_the_token() {
+    let idp = Idp::start().await;
+    let authorizer = Authorizer::new(idp.config()).with_hooks(ForbiddingHooks);
+
+    for hook in [
+        "validate_claims",
+        "build_context",
+        "build_policy_statement",
+        "usage_identifier_key",
+    ] {
+        let response = authorizer
+            .authorize(&event(&idp.token(json!({ "email": hook }))))
+            .await
+            .unwrap_or_else(|error| panic!("{hook}: {error:?}"));
+
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({
+                "context": {},
+                "policyDocument": {
+                    "Statement": [{
+                        "Action": ["execute-api:Invoke"],
+                        "Effect": "Deny",
+                        "Resource": ["arn:aws:execute-api:us-east-1:123456789012:a1b2c3d4e5/prod/*/*"],
+                    }],
+                    "Version": "2012-10-17",
+                },
+                "principalId": "usr_123",
+                "usageIdentifierKey": null,
+            }),
+            "{hook}"
+        );
+    }
+
+    // A token no hook forbids keeps the hooks' answer.
+    let allowed = authorizer
+        .authorize(&event(&idp.token(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.policy_document.statement[0].effect,
+        IamPolicyEffect::Allow
+    );
+    assert_eq!(allowed.policy_document.statement[0].resource, [METHOD_ARN]);
+    assert_eq!(allowed.context["credentials"], "secret".into());
+    assert_eq!(allowed.usage_identifier_key.as_deref(), Some("key"));
+}
+
+#[tokio::test]
+async fn forbids_only_with_error_forbidden() {
+    struct Lookalike;
+    impl AuthorizerHooks for Lookalike {
+        type State = ();
+        async fn build_context(
+            &self,
+            _claims: &Claims,
+            _context: Context,
+        ) -> Result<(Context, ()), BoxError> {
+            Err("Forbidden".into())
+        }
+    }
+
+    let idp = Idp::start().await;
+    let error = Authorizer::new(idp.config())
+        .with_hooks(Lookalike)
+        .authorize(&event(&idp.token(json!({}))))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Hook(_)), "{error:?}");
+
+    // A bad token is still unauthorized, whatever the hooks would say.
+    let error = Authorizer::new(idp.config())
+        .with_hooks(ForbiddingHooks)
+        .authorize(&event("not-a-jwt"))
+        .await
+        .unwrap_err();
+    assert!(error.is_unauthorized());
+}
