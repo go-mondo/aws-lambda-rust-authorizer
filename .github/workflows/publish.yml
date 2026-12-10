@@ -40,7 +40,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Test Rust handler
-        run: cargo test --locked
+        run: cargo test --all-features --locked
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6

@@ -8,7 +8,7 @@
 mod claims;
 mod config;
 mod discovery;
-mod error;
+pub(crate) mod error;
 mod policy;
 
 use std::future::Future;

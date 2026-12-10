@@ -297,6 +297,172 @@ const authorizer = new MondoAuthorizer(this, "MondoAuthorizer", {
 });
 ```
 
+## Tenant-scoped credentials
+
+An authorizer can hand its integrations AWS credentials for DynamoDB that reach only the request's
+tenant. The Rust side assumes a scope role with STS, tagging the session `TenantId=<tenant>`, and
+the CDK side builds that role so it can only be assumed with that tag and only reaches the tagged
+tenant's partitions. The two ship together because the tag and the role's policy have to agree.
+
+### Rust
+
+Enable the `sts` feature, which pulls in the AWS SDK for STS:
+
+```toml
+[dependencies]
+aws-config = "1"
+mondo-lambda-authorizer = { git = "https://github.com/go-mondo/aws-lambda-rust-authorizer", features = ["sts"] }
+```
+
+`mondo_lambda_authorizer::credentials::StsScopedCredentials` implements `ScopedCredentials`, whose
+`context(tenant_id)` returns the context entries to add for a tenant:
+
+| Context key                | Value                                                     |
+| -------------------------- | --------------------------------------------------------- |
+| `awsAccessKeyId`           | The scope role session's access key ID                    |
+| `awsSecretAccessKey`       | Its secret access key                                     |
+| `awsSessionToken`          | Its session token                                         |
+| `awsCredentialsExpiration` | When it expires, as JavaScript's `toISOString` formats it |
+| `scopeTenantId`            | The tenant it's scoped to, for the integration to check   |
+
+```rust
+use mondo_lambda_authorizer::credentials::{ScopedCredentials, StsScopedCredentials};
+use mondo_lambda_authorizer::rest_api::{
+    self, Authorizer, AuthorizerHooks, BoxError, Claims, Context, Error, get_claim,
+};
+
+struct Hooks<C> {
+    credentials: C,
+}
+
+impl<C: ScopedCredentials> AuthorizerHooks for Hooks<C> {
+    type State = ();
+
+    async fn build_context(
+        &self,
+        claims: &Claims,
+        mut context: Context,
+    ) -> Result<(Context, ()), BoxError> {
+        // A token without a tenant is denied here, and one whose tenant isn't a tenant ID is
+        // denied by `context`, before STS is called.
+        let tenant_id = get_claim(claims, "tnt").ok_or(Error::Unauthorized)?;
+        context.extend(self.credentials.context(&tenant_id).await?);
+
+        Ok((context, ()))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), lambda_runtime::Error> {
+    mondo_lambda_authorizer::logging::init();
+
+    let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let authorizer = Authorizer::from_env()?.with_hooks(Hooks {
+        credentials: StsScopedCredentials::from_env(&config),
+    });
+
+    rest_api::run(authorizer).await
+}
+```
+
+- **Tenant IDs.** Credentials are only issued for a Mondo tenant ID, `tnt_` and a 27-character
+  KSUID (`is_scopable`). For anything else, `context` returns `Error::Unauthorized`, which denies
+  the request, so credentials are never issued untagged or with a tag the role's trust policy
+  refuses. If your hooks read anything for the tenant, check `is_scopable` first, so a refused
+  token costs no reads.
+- **Caching.** Each tenant's credentials are reused until 15 minutes (`REFRESH_BEFORE_EXPIRY`)
+  before they expire, an hour after they're issued. API Gateway caches the context, these
+  credentials with it, for up to 5 minutes, and the integration runs with them after that, so they
+  must outlast both. The 100 most recently used tenants' credentials are kept
+  (`MAX_CACHED_TENANTS`). Reuse saves a call to STS per request and lets integrations keep the
+  clients they build for a tenant's credentials.
+- **Failures.** An STS error fails the request with a 500, which API Gateway doesn't cache, and the
+  next request tries again.
+- **No role.** `from_env` reads the role's ARN from `DYNAMODB_AUTHORIZER_SCOPE_ROLE_ARN`
+  (`SCOPE_ROLE_ARN_ENV`). Without it, a warning is logged at startup and requests get no
+  credentials, as with the Node.js authorizer.
+- **Testing.** `StsScopedCredentials::new` takes an STS client, so tests can point one at a mock
+  endpoint, and `with_clock` replaces the system clock. Hooks generic over `ScopedCredentials` can
+  be tested with a fake.
+
+This handler is `examples/tenant_scoped_credentials.rs`.
+
+### CDK
+
+`AuthorizerScopeRole`, from `@go-mondo/aws-lambda-rust-authorizer/cdk-rest-api`, is an `iam.Role`
+that:
+
+- can only be assumed by the authorizer's role, with exactly one session tag, `TenantId`, whose
+  value matches `tnt_` and 27 characters;
+- allows only `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `ConditionCheckItem`, and `Query`
+  (`SCOPED_ACTIONS`), on the tables named and their indexes;
+- only where every `dynamodb:LeadingKeys` matches `${aws:PrincipalTag/TenantId}` or
+  `${aws:PrincipalTag/TenantId}#*` (`LEADING_KEYS`).
+
+It grants the authorizer `sts:AssumeRole` and `sts:TagSession` on itself and sets
+`DYNAMODB_AUTHORIZER_SCOPE_ROLE_ARN` on it.
+
+```ts
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import {
+  AuthorizerScopeRole,
+  scopedReads,
+} from "@go-mondo/aws-lambda-rust-authorizer/cdk-rest-api";
+
+new AuthorizerScopeRole(this, "AuthorizerScopeRole", {
+  handler: authorizerHandler,
+  roleName: "my-api-authorizer-scope-role",
+  tables: [
+    customersTable,
+    "arn:aws:dynamodb:us-east-1:123456789012:table/Orders",
+    dynamodb.Table.fromTableName(this, "Tenants", "Tenants"),
+    // Only reads, of the tenant's `cfg_…` partitions
+    { ...scopedReads(settingsTable), partitions: ["cfg_*"] },
+  ],
+});
+```
+
+| Prop           | Type                              | Description                                                                                                                         |
+| -------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `handler`      | `lambda.Function`                 | The authorizer, which alone may assume the role (required)                                                                          |
+| `tables`       | `(ScopedTable \| LimitedTable)[]` | Each table as an ARN or a table construct, reached with every scoped action, its indexes too, or a `LimitedTable` (required)        |
+| `roleName`     | `string`                          | The role's name; generated by default                                                                                               |
+| `statements`   | `iam.PolicyStatement[]`           | What else the integrations may do, such as use a KMS key; hold each to the tenant with `TAGGED_TENANT`                              |
+| `grantHandler` | `boolean`                         | `false` leaves the handler's grant and environment to you, for an authorizer that assumes more than one scope role (default `true`) |
+
+A `LimitedTable` is `{ table, actions, partitions?, attributes? }`: only `actions` (some of
+`SCOPED_ACTIONS`); only the tenant's `partitions` when they're named, as `StringLike` patterns
+after `<tenant>#`, such as `app_*` (`KSUID_PATTERN` matches one ID's 27 characters); and only
+naming `attributes` when they're named (`dynamodb:Attributes`). Its indexes are reached only when
+`actions` includes `Query`. `scopedReads(table)` is a table reached by `GetItem` and `Query` alone.
+
+The constants `TENANT_TAG`, `TENANT_ID_PATTERN`, `KSUID_PATTERN`, `SCOPED_ACTIONS`,
+`LEADING_KEYS`, `TAGGED_TENANT`, and `SCOPE_ROLE_ARN_ENV` are exported too.
+
+### What the role does and doesn't bound
+
+`dynamodb:LeadingKeys` holds the partition keys a request names. The role allows a request only if
+each of them leads with the tenant, and that bounds the tenant only if your keys are laid out for
+it:
+
+- **Every partition key must lead with the tenant ID.** Each table's partition key, and each
+  global secondary index's, must be `<tenant>` or `<tenant>#…`, because an index is checked by its
+  own partition key. A table or index keyed some other way, by a user ID or an email, say, can't be
+  reached with these credentials, and an integration that needs it must use its function's own
+  role.
+- **No Scans, batches, PartiQL, or streams.** `ForAllValues` holds for a request that names no
+  partition key, so `LeadingKeys` would allow a `Scan` of every tenant's items. The role keeps to
+  actions that name one item's key or one partition, and grants no Scan, `BatchGetItem`,
+  `BatchWriteItem`, PartiQL (`ExecuteStatement` can scan), stream reads, or `DescribeTable`, so
+  its bound doesn't rest on how a request naming many keys, or none, is evaluated. An integration
+  that needs one must use its function's own role and bound the request itself.
+  `TransactGetItems` and `TransactWriteItems` are authorized item by item, as `GetItem`,
+  `PutItem`, `UpdateItem`, `DeleteItem`, and `ConditionCheckItem`, so they work.
+- **Only the tables named.** Statements added through `statements` are yours to bound, with
+  `${aws:PrincipalTag/TenantId}` (`TAGGED_TENANT`) in a resource or condition.
+- **Integrations still check the tenant.** The credentials are scoped to the tenant the authorizer
+  chose, so an integration should check `scopeTenantId` against the tenant its request acts on.
+
 ## Migrating from the Node.js authorizer
 
 Apps that use the packaged handler through `MondoAuthorizerHandler` can switch by changing the
@@ -383,10 +549,12 @@ so build one from `Default::default()` and set its fields rather than with a str
 ## Development
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
+cargo test && cargo test --all-features
 pnpm install && pnpm check && pnpm build
 cargo lambda build --release --arm64   # optional: build the Lambda binary locally
 ```
 
-The npm package publishes `Cargo.toml`, `Cargo.lock`, and `src/**/*.rs` so the construct can build
-the handler from `node_modules`. Keep the versions in `Cargo.toml` and `package.json` in sync.
+The npm package publishes `Cargo.toml`, `Cargo.lock`, `src/**/*.rs`, and `examples/**/*.rs` so the
+construct can build the handler from `node_modules`; Cargo refuses a manifest whose declared
+`[[example]]` is missing. Keep the versions in `Cargo.toml` and `package.json` in sync.

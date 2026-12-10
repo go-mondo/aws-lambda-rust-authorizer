@@ -28,6 +28,7 @@
     "dist",
     "Cargo.toml",
     "Cargo.lock",
+    "examples/**/*.rs",
     "src/**/*.rs"
   ],
   "publishConfig": {
